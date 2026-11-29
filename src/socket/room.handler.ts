@@ -35,19 +35,23 @@ export interface RoomState {
   isFirstGame: boolean;
   isDealing: boolean;
   dealingEndsAt: number | null;
+  turnEndsAt: number | null;
   isSettling: boolean;
   penaltyResults: any[];
 }
 
 export const rooms = new Map<string, RoomState>();
 const disconnectTimers = new Map<string, NodeJS.Timeout>();
+const turnTimers = new Map<string, NodeJS.Timeout>();
 
 type RoomAck = (response: { ok: boolean; roomId?: string; error?: string }) => void;
 type SocketUser = { id: string; username: string };
 
 const DEFAULT_BET = 1000;
+const ROOM_REACTIONS = new Set(['laugh', 'angry', 'bomb', 'wow', 'heart']);
 const DEAL_CARD_INTERVAL_MS = 64;
 const DEAL_FINISH_BUFFER_MS = 420;
+const TURN_TIMEOUT_MS = 30_000;
 const getDealDurationMs = (playerCount: number) => (
   Math.min(4, Math.max(2, playerCount)) * 13 * DEAL_CARD_INTERVAL_MS + DEAL_FINISH_BUFFER_MS
 );
@@ -92,6 +96,13 @@ const rejectRequest = (socket: Socket, ack: RoomAck | undefined, message: string
 };
 
 export function setupSocket(io: Server) {
+  const clearTurnTimer = (roomId: string) => {
+    const timer = turnTimers.get(roomId);
+    if (timer) clearTimeout(timer);
+    turnTimers.delete(roomId);
+  };
+
+  let scheduleTurnTimer: (room: RoomState) => void = () => undefined;
 
   const getWalletBalance = async (userId: string) => {
     // Older accounts may predate the wallet feature. Upsert makes their state
@@ -162,6 +173,7 @@ export function setupSocket(io: Server) {
 
       // Nếu không còn người chơi thật nào trong phòng -> Hủy bàn
       if (totalRemaining === 0 || remainingHumanCount === 0) {
+        clearTurnTimer(roomId);
         rooms.delete(roomId);
         io.to(roomId).emit('room:cancelled', {
           roomId,
@@ -179,6 +191,8 @@ export function setupSocket(io: Server) {
             room.passedPlayers = [];
             room.isDealing = false;
             room.dealingEndsAt = null;
+            room.turnEndsAt = null;
+            clearTurnTimer(roomId);
             io.to(roomId).emit('room:cancelled', {
               roomId,
               reason: 'Ván đấu bị hủy do không đủ 2 người chơi.'
@@ -204,6 +218,7 @@ export function setupSocket(io: Server) {
             }
 
             emitRoomState(room, 'game:update');
+            scheduleTurnTimer(room);
             checkAndRunBotTurn(roomId);
           }
         } else {
@@ -425,6 +440,7 @@ export function setupSocket(io: Server) {
 
     room.turnIndex = nextTurn;
 
+    scheduleTurnTimer(room);
     emitRoomState(room, 'game:update');
     checkAndRunBotTurn(room.id);
   };
@@ -478,6 +494,8 @@ export function setupSocket(io: Server) {
       room.turnIndex = -1;
       room.isDealing = false;
       room.dealingEndsAt = null;
+      room.turnEndsAt = null;
+      clearTurnTimer(room.id);
       room.isFirstGame = false;
       room.isSettling = true;
       room.penaltyResults = [];
@@ -524,9 +542,52 @@ export function setupSocket(io: Server) {
 
     room.turnIndex = nextTurn;
 
+    scheduleTurnTimer(room);
     emitRoomState(room, 'game:update');
     checkAndRunBotTurn(room.id);
     return { ok: true as const };
+  };
+
+  scheduleTurnTimer = (room: RoomState) => {
+    clearTurnTimer(room.id);
+    if (room.status !== 'PLAYING' || room.isDealing || room.turnIndex < 0) {
+      room.turnEndsAt = null;
+      return;
+    }
+
+    const expectedTurn = room.turnIndex;
+    const deadline = Date.now() + TURN_TIMEOUT_MS;
+    room.turnEndsAt = deadline;
+
+    const timer = setTimeout(() => {
+      const currentRoom = rooms.get(room.id);
+      if (
+        !currentRoom
+        || currentRoom.status !== 'PLAYING'
+        || currentRoom.isDealing
+        || currentRoom.turnIndex !== expectedTurn
+        || currentRoom.turnEndsAt !== deadline
+      ) return;
+
+      if (currentRoom.centerCards.length > 0) {
+        processPass(currentRoom, expectedTurn);
+        return;
+      }
+
+      const playerCount = currentRoom.players.length;
+      let nextTurn = (expectedTurn + 1) % playerCount;
+      let attempts = 0;
+      while (currentRoom.ranks[nextTurn] !== undefined && attempts < playerCount) {
+        nextTurn = (nextTurn + 1) % playerCount;
+        attempts++;
+      }
+      currentRoom.turnIndex = nextTurn;
+      scheduleTurnTimer(currentRoom);
+      emitRoomState(currentRoom, 'game:update');
+      checkAndRunBotTurn(currentRoom.id);
+    }, TURN_TIMEOUT_MS);
+
+    turnTimers.set(room.id, timer);
   };
 
   const getPublicRoomState = (room: RoomState, viewerId?: string) => {
@@ -543,6 +604,8 @@ export function setupSocket(io: Server) {
       isFirstMove: room.isFirstMove,
       isDealing: room.isDealing,
       dealingEndsAt: room.dealingEndsAt,
+      turnEndsAt: room.turnEndsAt,
+      serverNow: Date.now(),
       isSettling: room.isSettling,
       penaltyResults: room.penaltyResults || [],
       players: room.players.map(p => ({
@@ -570,6 +633,8 @@ export function setupSocket(io: Server) {
   };
 
   io.on('connection', (socket: Socket) => {
+    let lastChatAt = 0;
+    let lastReactionAt = 0;
 
     socket.on('auth', (data: { token?: string }, ack?: (response: { ok: boolean; userId?: string; username?: string; error?: string }) => void) => {
       try {
@@ -639,6 +704,7 @@ export function setupSocket(io: Server) {
         isFirstGame: true,
         isDealing: false,
         dealingEndsAt: null,
+        turnEndsAt: null,
         isSettling: false,
         penaltyResults: []
       };
@@ -700,6 +766,69 @@ export function setupSocket(io: Server) {
       socket.leave(data?.roomId);
       handlePlayerLeaveRoom(user.id, data?.roomId);
       ack?.({ ok: true, roomId: data?.roomId });
+    });
+
+    socket.on('room:chat', (data: { roomId?: string; message?: string }) => {
+      const roomId = String(data?.roomId || '');
+      const room = rooms.get(roomId);
+      const user = getSocketUser(socket);
+      const player = user ? room?.players.find(candidate => candidate.id === user.id) : undefined;
+
+      if (!room || !user || !player || player.isBot) return;
+
+      const now = Date.now();
+      if (now - lastChatAt < 500) {
+        socket.emit('room:chat:error', 'Bạn đang gửi tin nhắn quá nhanh.');
+        return;
+      }
+
+      const message = String(data?.message || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 160);
+      if (!message) return;
+
+      lastChatAt = now;
+      io.to(roomId).emit('room:chat', {
+        id: `${now}-${socket.id}`,
+        userId: user.id,
+        username: user.username,
+        message,
+        sentAt: now
+      });
+    });
+
+    socket.on('room:reaction', (data: { roomId?: string; reaction?: string; targetUserId?: string }) => {
+      const roomId = String(data?.roomId || '');
+      const room = rooms.get(roomId);
+      const user = getSocketUser(socket);
+      const player = user ? room?.players.find(candidate => candidate.id === user.id) : undefined;
+      const reaction = String(data?.reaction || '');
+
+      if (!room || !user || !player || player.isBot || !ROOM_REACTIONS.has(reaction)) return;
+
+      let targetUserId: string | undefined;
+      if (reaction === 'bomb') {
+        targetUserId = String(data?.targetUserId || '');
+        const targetPlayer = room.players.find(candidate => candidate.id === targetUserId);
+        if (!targetPlayer || targetPlayer.id === user.id) {
+          socket.emit('room:chat:error', { message: 'Mục tiêu ném bom không hợp lệ.' });
+          return;
+        }
+      }
+
+      const now = Date.now();
+      if (now - lastReactionAt < 800) return;
+      lastReactionAt = now;
+
+      io.to(roomId).emit('room:reaction', {
+        id: `${now}-${socket.id}`,
+        userId: user.id,
+        username: user.username,
+        reaction,
+        targetUserId,
+        sentAt: now
+      });
     });
 
     socket.on('room:add_bot', (data: { roomId: string }, ack?: RoomAck) => {
@@ -775,6 +904,7 @@ export function setupSocket(io: Server) {
       const dealDurationMs = getDealDurationMs(N);
       const dealingEndsAt = Date.now() + dealDurationMs;
       room.dealingEndsAt = dealingEndsAt;
+      room.turnEndsAt = null;
       room.playerMoveCounts = { 0: 0, 1: 0, 2: 0, 3: 0 };
 
       let startingPlayer = 0;
@@ -824,6 +954,7 @@ export function setupSocket(io: Server) {
 
         currentRoom.isDealing = false;
         currentRoom.dealingEndsAt = null;
+        scheduleTurnTimer(currentRoom);
         emitRoomState(currentRoom, 'game:update');
         checkAndRunBotTurn(currentRoom.id);
       }, dealDurationMs);
