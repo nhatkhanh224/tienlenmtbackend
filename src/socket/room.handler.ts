@@ -7,6 +7,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { PrismaClient } from '@prisma/client';
 import jwt from 'jsonwebtoken';
 import { config } from '../config/env';
+import { getBlackjackLobbyRooms, registerBlackjackSocketHandlers } from './blackjack.handler';
 
 const prisma = new PrismaClient();
 
@@ -116,13 +117,15 @@ export function setupSocket(io: Server) {
   };
 
   const getLobbyRoomsList = () => {
-    return Array.from(rooms.values()).map(r => ({
+    const tienLenRooms = Array.from(rooms.values()).map(r => ({
       id: r.id,
       playersCount: r.players.length,
       status: r.status,
       bet: r.bet,
-      hostName: r.players.find(p => p.id === r.hostId)?.username || 'Host'
+      hostName: r.players.find(p => p.id === r.hostId)?.username || 'Host',
+      gameMode: 'tienlen' as const
     }));
+    return [...tienLenRooms, ...getBlackjackLobbyRooms()];
   };
 
   const broadcastLobbyRooms = () => {
@@ -635,6 +638,16 @@ export function setupSocket(io: Server) {
   io.on('connection', (socket: Socket) => {
     let lastChatAt = 0;
     let lastReactionAt = 0;
+
+    registerBlackjackSocketHandlers({
+      io,
+      socket,
+      getUser: () => getSocketUser(socket),
+      getWalletBalance,
+      broadcastLobbyRooms,
+      leaveOtherRooms: handlePlayerLeaveRoom,
+      leaveSocketGameRooms: () => leaveSocketGameRooms(socket)
+    });
 
     socket.on('auth', (data: { token?: string }, ack?: (response: { ok: boolean; userId?: string; username?: string; error?: string }) => void) => {
       try {
